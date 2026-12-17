@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'vitest'
 import { spawnSync } from 'node:child_process'
 import path from 'node:path'
-import { builderNodeOptions, runElectronBuilder } from './run-electron-builder.mjs'
+import { assertPackagedRuntime, builderNodeOptions, packagedAppOutDir, runElectronBuilder } from './run-electron-builder.mjs'
 import fs from 'node:fs'
 import os from 'node:os'
 import { publishPackagingInputs } from './prepared-packaging.mjs'
@@ -102,4 +102,45 @@ test('source builds hand every child the builder heap without rewriting inherite
   const quoted = '--require "/tmp/sp  ace/p.cjs"'
   assert.ok(builderNodeOptions(quoted).startsWith(quoted))
   assert.match(builderNodeOptions('--max-old-space-size=16384 --max-old-space-size=4096'), heap)
+})
+
+test('post-build integrity gate rejects a packaged app missing Chromium runtime files', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'builder-integrity-'))
+  try {
+    const win = path.join(root, 'win-unpacked')
+    fs.mkdirSync(path.join(win, 'locales'), { recursive: true })
+    fs.writeFileSync(path.join(win, 'icudtl.dat'), 'icu')
+    fs.writeFileSync(path.join(win, 'locales', 'en-US.pak'), 'pak')
+    assertPackagedRuntime(win, 'win32')
+    fs.rmSync(path.join(win, 'locales'), { recursive: true })
+    assert.throws(() => assertPackagedRuntime(win, 'win32'), /locale directory/)
+    fs.mkdirSync(path.join(win, 'locales'), { recursive: true })
+    fs.writeFileSync(path.join(win, 'locales', 'en-US.pak'), '')
+    assert.throws(() => assertPackagedRuntime(win, 'win32'), /locale directory/)
+    fs.writeFileSync(path.join(win, 'icudtl.dat'), '')
+    assert.throws(() => assertPackagedRuntime(win, 'win32'), /icudtl\.dat/)
+
+    const mac = path.join(root, 'mac-arm64')
+    const framework = path.join(mac, 'Hermes.app', 'Contents', 'Frameworks', 'Electron Framework.framework', 'Versions', 'A', 'Resources')
+    fs.mkdirSync(framework, { recursive: true })
+    fs.mkdirSync(path.join(mac, 'Hermes.app', 'Contents', 'Resources', 'en.lproj'), { recursive: true })
+    fs.writeFileSync(path.join(framework, 'icudtl.dat'), 'icu')
+    assertPackagedRuntime(mac, 'darwin')
+    assert.throws(() => assertPackagedRuntime(path.join(root, 'mac'), 'darwin'), /icudtl\.dat/)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('packaged output dir mirrors electron-builder naming and honours a directories.output override', () => {
+  const desktop = path.resolve(import.meta.dirname, '..')
+  assert.equal(packagedAppOutDir(['--dir', '--win', '--x64'], { platform: 'win32', arch: 'x64' }), path.join(desktop, 'release', 'win-unpacked'))
+  assert.equal(packagedAppOutDir(['--dir'], { platform: 'win32', arch: 'arm64' }), path.join(desktop, 'release', 'win-arm64-unpacked'))
+  assert.equal(packagedAppOutDir(['--mac', '--arm64'], { platform: 'darwin', arch: 'arm64' }), path.join(desktop, 'release', 'mac-arm64'))
+  assert.equal(packagedAppOutDir(['--dir', '--x64'], { platform: 'darwin', arch: 'x64' }), path.join(desktop, 'release', 'mac'))
+  const staging = path.join(os.tmpdir(), 'hermes-staging-fixture')
+  assert.equal(
+    packagedAppOutDir(['--dir', `-c.directories.output=${staging}`], { platform: 'win32', arch: 'x64' }),
+    path.join(staging, 'win-unpacked')
+  )
 })

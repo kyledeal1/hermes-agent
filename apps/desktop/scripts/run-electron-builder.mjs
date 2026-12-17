@@ -130,6 +130,62 @@ function selectedPlatform(args) {
   return platforms[0] || process.platform
 }
 
+/**
+ * The unpacked app dir electron-builder writes for one target:
+ * `<directories.output>/<win|linux|mac>[-<arch>][-unpacked]`, where x64 (the
+ * default arch) carries no suffix. Mirrors PlatformPackager.computeAppOutDir.
+ * An explicit `-c.directories.output=` (the desktop updater's staging dir) wins
+ * over the config's `directories.output`.
+ * @param {string[]} args
+ * @param {{ platform: string, arch: string }} target
+ * @param {string} [projectDir]
+ * @returns {string}
+ */
+export function packagedAppOutDir(args, { platform, arch }, projectDir = app) {
+  const override = args.filter(arg => /^(?:-c|--config)\.directories\.output=/.test(arg)).at(-1)
+  const config = createRequire(path.join(projectDir, 'package.json'))(path.join(projectDir, 'electron-builder.config.cjs'))
+  const output = override ? override.slice(override.indexOf('=') + 1) : (config.directories?.output ?? 'release')
+  const key = platform === 'darwin' ? 'mac' : platform === 'win32' ? 'win' : 'linux'
+  return path.resolve(projectDir, output, `${key}${arch === 'x64' ? '' : `-${arch}`}${platform === 'darwin' ? '' : '-unpacked'}`)
+}
+
+/**
+ * Post-build integrity gate (plans/hermes-desktop-launch-failure-20260916,
+ * proposal 3): a partial pack that loses Chromium's runtime data files ships an
+ * app that launches nothing — Electron dies in ICU init before a window exists,
+ * with no dialog and no log on the user's machine. Assert icudtl.dat and the
+ * locale directory on the finished unpacked app so the build fails here instead
+ * of on the next cold launch.
+ * @param {string} appOutDir
+ * @param {string} platform
+ * @param {string} [productName]
+ * @returns {void}
+ */
+export function assertPackagedRuntime(appOutDir, platform, productName = 'Hermes') {
+  const root = platform === 'darwin' ? path.join(appOutDir, `${productName}.app`, 'Contents') : appOutDir
+  const icudtl = platform === 'darwin'
+    ? path.join(root, 'Frameworks', 'Electron Framework.framework', 'Versions', 'A', 'Resources', 'icudtl.dat')
+    : path.join(root, 'icudtl.dat')
+  const locales = platform === 'darwin' ? path.join(root, 'Resources') : path.join(root, 'locales')
+  const problems = []
+  if (!fs.existsSync(icudtl) || !fs.statSync(icudtl).isFile() || fs.statSync(icudtl).size === 0) {
+    problems.push(`missing or empty ${icudtl}`)
+  }
+  const localeEntries = fs.existsSync(locales) && fs.statSync(locales).isDirectory()
+    ? fs.readdirSync(locales).filter(name => name.endsWith(platform === 'darwin' ? '.lproj' : '.pak'))
+      .map(name => path.join(locales, name))
+    : []
+  const hasLocaleData = platform === 'darwin'
+    ? localeEntries.some(entry => fs.statSync(entry).isDirectory())
+    : localeEntries.some(entry => fs.statSync(entry).isFile() && fs.statSync(entry).size > 0)
+  if (!hasLocaleData) problems.push(`missing or empty locale directory ${locales}`)
+  if (problems.length > 0) {
+    throw new Error(`Packaged app integrity check failed for ${appOutDir}: ${problems.join('; ')}. ` +
+      'Electron cannot start without these Chromium runtime files — rebuild the app.')
+  }
+  console.log(`[builder] verified Chromium runtime files in ${appOutDir}`)
+}
+
 /** @param {string[]} args @param {{ spawn?: typeof spawnSync }} [options] @returns {number} */
 export function runElectronBuilder(args, { spawn = spawnSync } = {}) {
   const validateOnly = args.includes('--validate-only')
@@ -163,7 +219,10 @@ export function runElectronBuilder(args, { spawn = spawnSync } = {}) {
     '--config', 'electron-builder.config.cjs', '--publish', 'never', `-c.electronDist=${inputs.electron}`,
     ...toolsetArguments(inputs)], { cwd: app, stdio: 'inherit', env })
   if (result.error) throw result.error
-  return result.status ?? 1
+  if ((result.status ?? 1) !== 0) return result.status ?? 1
+  const config = createRequire(path.join(app, 'package.json'))(path.join(app, 'electron-builder.config.cjs'))
+  assertPackagedRuntime(packagedAppOutDir(args, { platform, arch }), platform, config.productName)
+  return 0
 }
 
 /** @param {string[]} args @returns {string[]} */
